@@ -20,8 +20,9 @@ use starbase::{
 };
 use starbase_utils::{envx, string_vec};
 use std::env;
+use std::panic;
 use std::process::ExitCode;
-use tracing::debug;
+use tracing::{debug, error};
 
 fn get_tracing_modules() -> Vec<String> {
     let mut modules = string_vec!["proto", "schematic", "starbase", "warpgate"];
@@ -33,6 +34,51 @@ fn get_tracing_modules() -> Vec<String> {
     }
 
     modules
+}
+
+fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&'static str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.to_owned()
+    } else {
+        "<non-string panic payload>".to_owned()
+    }
+}
+
+fn setup_panic_logging_hook() {
+    let previous_hook = panic::take_hook();
+
+    panic::set_hook(Box::new(move |panic_info| {
+        let payload = panic_payload_to_string(panic_info.payload());
+        let location = panic_info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "<unknown>".into());
+        let backtrace = std::backtrace::Backtrace::force_capture();
+
+        error!(
+            payload,
+            location,
+            backtrace = %backtrace,
+            "Unhandled panic encountered"
+        );
+
+        previous_hook(panic_info);
+    }));
+}
+
+fn log_error_chain(error: &miette::Report) {
+    error!(error = %error, details = ?error, "Command failed");
+
+    let mut source = error.source();
+    let mut depth = 1;
+
+    while let Some(cause) = source {
+        error!(depth, cause = %cause, "Caused by");
+        source = cause.source();
+        depth += 1;
+    }
 }
 
 #[tokio::main]
@@ -57,10 +103,11 @@ async fn main() -> MainResult {
         filter_modules: get_tracing_modules(),
         log_env: "PROTO_APP_LOG".into(),
         log_file: cli.log_file.clone(),
-        show_spans: cli.log.is_verbose(),
+        show_spans: cli.log.is_verbose() || matches!(cli.command, Commands::Install(_)),
         // test_env: "PROTO_TEST".into(),
         ..TracingOptions::default()
     });
+    setup_panic_logging_hook();
 
     let session = ProtoSession::new(cli);
     let mut args = env::args_os().collect::<Vec<_>>();
@@ -75,7 +122,7 @@ async fn main() -> MainResult {
         session.cli_version
     );
 
-    let exit_code = app
+    let exit_code = match app
         .run(session, |session| async {
             match session.cli.command.clone() {
                 Commands::Activate(args) => commands::activate(session, args).await,
@@ -113,7 +160,15 @@ async fn main() -> MainResult {
                 Commands::Versions(args) => commands::versions(session, args).await,
             }
         })
-        .await?;
+        .await
+    {
+        Ok(code) => code,
+        Err(error) => {
+            log_error_chain(&error);
+
+            return Err(error);
+        }
+    };
 
     Ok(ExitCode::from(exit_code))
 }

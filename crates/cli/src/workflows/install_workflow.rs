@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
-use tracing::{debug, warn};
+use tracing::{debug, info, instrument, trace, warn};
 
 #[derive(Debug)]
 pub enum InstallOutcome {
@@ -85,11 +85,21 @@ impl InstallWorkflow {
         )
     }
 
+    #[instrument(
+        skip(self, spec, params),
+        fields(tool = %self.tool.get_id()),
+        err(level = "error"),
+        ret(level = "trace")
+    )]
     pub async fn install(
         &mut self,
         spec: &mut ToolSpec,
         params: InstallWorkflowParams,
     ) -> Result<InstallOutcome, ProtoCliError> {
+        info!(
+            tool = self.tool.get_id().as_str(),
+            "Starting install workflow"
+        );
         let started = Instant::now();
 
         self.progress_reporter.set_message(format!(
@@ -115,7 +125,10 @@ impl InstallWorkflow {
             // Ensure bins/shims exist
             Linker::link(&self.tool, spec, false).await?;
 
-            return Ok(InstallOutcome::AlreadyInstalled(self.tool.get_id().clone()));
+            let outcome = InstallOutcome::AlreadyInstalled(self.tool.get_id().clone());
+            trace!(tool = self.tool.get_id().as_str(), outcome = ?outcome, "Install workflow completed");
+
+            return Ok(outcome);
         }
 
         // Run pre-install hooks
@@ -125,7 +138,10 @@ impl InstallWorkflow {
         let record = self.do_install(spec, &params).await?;
 
         if record.is_none() {
-            return Ok(InstallOutcome::FailedToInstall(self.tool.get_id().clone()));
+            let outcome = InstallOutcome::FailedToInstall(self.tool.get_id().clone());
+            trace!(tool = self.tool.get_id().as_str(), outcome = ?outcome, "Install workflow completed");
+
+            return Ok(outcome);
         }
 
         let pinned = self.pin_version(spec, &params.pin_to).await?;
@@ -152,9 +168,18 @@ impl InstallWorkflow {
         )
         .await?;
 
-        Ok(InstallOutcome::Installed(self.tool.get_id().clone()))
+        let outcome = InstallOutcome::Installed(self.tool.get_id().clone());
+        trace!(tool = self.tool.get_id().as_str(), outcome = ?outcome, "Install workflow completed");
+
+        Ok(outcome)
     }
 
+    #[instrument(
+        skip(self, spec, params),
+        fields(tool = %self.tool.get_id()),
+        err(level = "error"),
+        ret(level = "trace")
+    )]
     pub async fn install_with_logging(
         &mut self,
         spec: &mut ToolSpec,
@@ -198,6 +223,13 @@ impl InstallWorkflow {
             log.add_title("Downloading pre-built");
         }
 
+        trace!(
+            tool = self.tool.get_id().as_str(),
+            build = is_build,
+            multiple = is_multiple,
+            "Running install workflow with log capture",
+        );
+
         match self.install(spec, params).await {
             Ok(record) => {
                 let config = self.tool.proto.load_config()?;
@@ -222,6 +254,7 @@ impl InstallWorkflow {
         }
     }
 
+    #[instrument(skip(self, spec, params), fields(tool = %self.tool.get_id()), err(level = "error"))]
     async fn pre_install(
         &self,
         spec: &ToolSpec,
@@ -253,6 +286,7 @@ impl InstallWorkflow {
         Ok(())
     }
 
+    #[instrument(skip(self, spec, params), fields(tool = %self.tool.get_id()), err(level = "error"))]
     async fn do_install(
         &mut self,
         spec: &mut ToolSpec,
@@ -355,6 +389,7 @@ impl InstallWorkflow {
         Ok(record)
     }
 
+    #[instrument(skip(self, spec, params), fields(tool = %self.tool.get_id()), err(level = "error"))]
     async fn post_install(
         &self,
         spec: &ToolSpec,

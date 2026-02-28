@@ -13,11 +13,11 @@ use starbase::AppResult;
 use starbase_console::ui::*;
 use starbase_console::utils::formats::format_duration;
 use starbase_styles::color;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio::time::sleep;
-use tracing::{debug, info, instrument, trace};
+use tracing::{debug, error, info, instrument, trace};
 
 #[derive(Args, Clone, Debug, Default)]
 pub struct InstallArgs {
@@ -133,12 +133,31 @@ pub fn enforce_requirements(
     Ok(())
 }
 
-#[instrument(skip(session))]
+fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&'static str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.to_owned()
+    } else {
+        "<non-string panic payload>".to_owned()
+    }
+}
+
+#[instrument(
+    skip(session, args),
+    fields(tool = %context),
+    err(level = "error"),
+    ret(level = "trace")
+)]
 pub async fn install_one(
     session: ProtoSession,
     args: InstallArgs,
     context: ToolContext,
 ) -> AppResult {
+    info!(
+        tool = context.as_str(),
+        "Starting install for a single tool"
+    );
     debug!(tool = context.as_str(), "Loading tool");
 
     let tool = session.load_tool(&context).await?;
@@ -214,6 +233,11 @@ pub async fn install_one(
 
     let outcome = result?;
     let tool = workflow.tool;
+    info!(
+        tool = tool.get_id().as_str(),
+        outcome = ?outcome,
+        "Finished install for a single tool"
+    );
 
     if args.internal || args.quiet {
         session.console.err.flush()?;
@@ -257,7 +281,7 @@ pub async fn install_one(
     Ok(None)
 }
 
-#[instrument(skip(session))]
+#[instrument(skip(session, args), err(level = "error"), ret(level = "trace"))]
 async fn install_all(session: ProtoSession, args: InstallArgs) -> AppResult {
     debug!("Loading all tools and detecting versions to install");
 
@@ -318,6 +342,7 @@ async fn install_all(session: ProtoSession, args: InstallArgs) -> AppResult {
     let mut topo_graph = InstallGraph::new(&tools);
     let mut workflow_manager = InstallWorkflowManager::new(session.console.clone(), args.quiet);
     let mut set = JoinSet::new();
+    let mut tasks_by_id = HashMap::new();
     let started = Instant::now();
     let force = args.force;
     let pin_to = args.get_pin_location();
@@ -336,10 +361,14 @@ async fn install_all(session: ProtoSession, args: InstallArgs) -> AppResult {
         spec.update_lockfile = !args.internal;
 
         let tool_context = tool.context.clone();
+        let tool_id = tool.get_id().clone();
         let topo_graph = topo_graph.clone();
         let mut workflow = workflow_manager.create_workflow(tool);
+        let task_tool_id = tool_id.clone();
 
         let handle = set.spawn(async move {
+            trace!(tool = task_tool_id.as_str(), "Install worker task started",);
+
             while let Some(status) = topo_graph
                 .check_install_status(workflow.tool.get_id())
                 .await
@@ -389,12 +418,18 @@ async fn install_all(session: ProtoSession, args: InstallArgs) -> AppResult {
             {
                 Ok(outcome) => {
                     topo_graph.mark_installed(workflow.tool.get_id()).await;
+                    info!(
+                        tool = task_tool_id.as_str(),
+                        outcome = ?outcome,
+                        "Install worker task finished",
+                    );
                     outcome
                 }
                 Err(error) => {
-                    trace!(
-                        "Failed to run {} install workflow: {error}",
-                        color::id(workflow.tool.get_id())
+                    error!(
+                        tool = task_tool_id.as_str(),
+                        error = %error,
+                        "Failed to run install workflow",
                     );
 
                     topo_graph.mark_not_installed(workflow.tool.get_id()).await;
@@ -402,9 +437,11 @@ async fn install_all(session: ProtoSession, args: InstallArgs) -> AppResult {
                 }
             }
         });
+        let task_id = handle.id();
+        tasks_by_id.insert(task_id, tool_id);
 
         trace!(
-            task_id = handle.id().to_string(),
+            task_id = task_id.to_string(),
             "Spawning {} in background task",
             color::id(tool_context)
         );
@@ -419,15 +456,30 @@ async fn install_all(session: ProtoSession, args: InstallArgs) -> AppResult {
     while let Some(result) = set.join_next_with_id().await {
         match result {
             Err(error) => {
-                trace!(
-                    task_id = error.id().to_string(),
-                    "Spawned task failed: {}", error
-                );
+                let task_id = error.id();
+                let tool_id = tasks_by_id.remove(&task_id);
 
-                // What to do here?
-                failed.push(Id::raw("unknown"));
+                if error.is_panic() {
+                    let payload = panic_payload_to_string(error.into_panic());
+                    error!(
+                        task_id = task_id.to_string(),
+                        tool = tool_id.as_ref().map(|id| id.as_str()),
+                        payload,
+                        "Install worker task panicked",
+                    );
+                } else {
+                    error!(
+                        task_id = task_id.to_string(),
+                        tool = tool_id.as_ref().map(|id| id.as_str()),
+                        error = %error,
+                        "Install worker task failed to join",
+                    );
+                }
+
+                failed.push(tool_id.unwrap_or_else(|| Id::raw("unknown")));
             }
             Ok((task_id, outcome)) => {
+                tasks_by_id.remove(&task_id);
                 trace!(task_id = task_id.to_string(), "Spawned task successful");
 
                 match outcome {
@@ -486,7 +538,7 @@ async fn install_all(session: ProtoSession, args: InstallArgs) -> AppResult {
     Ok(Some(failed_count as u8))
 }
 
-#[instrument(skip(session))]
+#[instrument(skip(session, args), fields(single = args.context.is_some()), err(level = "error"), ret(level = "trace"))]
 pub async fn install(session: ProtoSession, args: InstallArgs) -> AppResult {
     match args.context.clone() {
         Some(context) => install_one(session, args, context).await,
